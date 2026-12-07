@@ -40,7 +40,7 @@ def main(raw_args=None):
     from source.tg_reader import extract_telomere_reads, quick_grab_all_reads_nodup
     from source.tg_tel    import choose_tl_from_observations, get_allele_tsv_dat, get_tel_repeat_comp_parallel, merge_allele_tsv_dat, parse_tsv, write_blank_stats_tsv
     from source.tg_tvr    import cluster_consensus_tvrs, cluster_tvrs, quick_get_tvrtel_lens
-    from source.tg_util   import annotate_interstitial_tel, check_aligner_exe, compute_n50, dir_exists, exists_and_is_nonzero, get_allele_flags, get_downsample_inds, get_file_type, LEXICO_2_IND, makedir, mv, parse_read, RC, rm, strip_allele_flags, strip_paths_from_string, BLANK_CHR, INTERSTITIAL_FLAG, LOW_READCOUNT_FLAG, UNCLUST_CHR, UNCLUST_POS
+    from source.tg_util   import annotate_interstitial_tel, check_aligner_exe, compute_n50, dir_exists, exists_and_is_nonzero, get_allele_flags, get_downsample_inds, get_file_type, LEXICO_2_IND, makedir, mv, parse_read, RC, read_weighted_median, rm, strip_allele_flags, strip_paths_from_string, BLANK_CHR, INTERSTITIAL_FLAG, LOW_READCOUNT_FLAG, UNCLUST_CHR, UNCLUST_POS
     #
     parser = argparse.ArgumentParser(description='Telogator', formatter_class=argparse.ArgumentDefaultsHelpFormatter,)
     #
@@ -71,10 +71,12 @@ def main(raw_args=None):
     parser.add_argument('--collapse-dist',  type=float, required=False, metavar='0.050',  default=0.050,    help="[COLLAPSE] Merging clusters with similar TVRs")
     parser.add_argument('--collapse-small', type=float, required=False, metavar='0.120',  default=0.120,    help="[COLLAPSE] Merging small alleles into best match on same arm")
     parser.add_argument('--collapse-cross', type=float, required=False, metavar='0.080',  default=0.080,    help="[COLLAPSE] Merging small alleles into best match on different arm")
+    parser.add_argument('--collapse-large', type=float, required=False, metavar='0.025',  default=0.025,    help="[COLLAPSE] Merging large alleles")
+    parser.add_argument('--collapse-pref',  type=float, required=False, metavar='0.010',  default=0.010,    help="[COLLAPSE] Merging alleles on same arm and with same TVR prefix")
     parser.add_argument('--subtel-split',   type=str,   required=False, metavar='split',  default='split',  help="Split clusters with different subtels: off / report / split", choices=['off', 'report', 'split'])
     #
     parser.add_argument('-afa-x', type=int, required=False, metavar='15000', default=15000, help="[ALL_FINAL_ALLELES.PNG] X axis max")
-    parser.add_argument('-afa-t', type=int, required=False, metavar='500',   default=500,   help="[ALL_FINAL_ALLELES.PNG] X axis tick steps")
+    parser.add_argument('-afa-t', type=int, required=False, metavar='1000',  default=1000,  help="[ALL_FINAL_ALLELES.PNG] X axis tick steps")
     parser.add_argument('-afa-a', type=int, required=False, metavar='100',   default=100,   help="[ALL_FINAL_ALLELES.PNG] Min ATL to include allele")
     #
     parser.add_argument('-va-y', type=int, required=False, metavar='20000', default=20000, help="[VIOLIN_ATL.PNG] Y axis max")
@@ -97,6 +99,7 @@ def main(raw_args=None):
     parser.add_argument('--debug-collapse', required=False, action='store_true', default=False, help="[DEBUG] Plot TVR distances during final collapse")
     parser.add_argument('--skip-collapse',  required=False, action='store_true', default=False, help="[DEBUG] Skip final collapse")
     parser.add_argument('--accurate',       required=False, action='store_true', default=False, help="[PERFORMANCE] Use slower but more accurate TVR scoring")
+    parser.add_argument('--somatic',        required=False, action='store_true', default=False, help="[EXPERIMENTAL] Use settings for uneven copy number between arms")
     #
     parser.add_argument('--minimap2',      type=str, required=False, metavar='exe',     default='minimap2', help="/path/to/minimap2")
     parser.add_argument('--ref',           type=str, required=False, metavar='ref.fa',  default='',   help="Reference filename (only needed if input is cram)")
@@ -128,6 +131,8 @@ def main(raw_args=None):
     COLLAPSE_DIST         = args.collapse_dist
     COLLAPSE_SMALL_DIST   = args.collapse_small
     COLLAPSE_CROSS_DIST   = args.collapse_cross
+    COLLAPSE_LARGE_DIST   = args.collapse_large
+    COLLAPSE_PREF_DIST    = args.collapse_pref
     #
     VIOLIN_YMAX   = args.va_y
     VIOLIN_TICK   = args.va_t
@@ -165,6 +170,21 @@ def main(raw_args=None):
     SKIP_COLLAPSE         = args.skip_collapse
     SUBTEL_SPLIT_MODE     = args.subtel_split
 
+    # somatic params
+    #
+    SOMATIC = args.somatic
+    COLLAPSE_BY_READCOUNT = True
+    LOWCOUNT_REL = LOW_READCOUNT_REL
+    SPLIT_MIN_FRAC = SUBTEL_SPLIT_MIN_FRAC
+    if SOMATIC:
+        print('--somatic was specified, overriding --filt-tel')
+        FILT_TERM_TEL = 100
+        COLLAPSE_BY_READCOUNT = False
+        LOWCOUNT_REL = 0.050
+        SPLIT_MIN_FRAC = 0.100
+
+    # some hardcoded params for experimental fusion detection
+    #
     MIN_INTERSTITIAL_TL = 100
     MIN_FUSION_ANCHOR = 1000
 
@@ -733,6 +753,52 @@ def main(raw_args=None):
     #
     clustered_consensus_tvrs = cluster_consensus_tvrs(all_consensus_tvrs, KMER_METADATA, **collapse_clust_params)
     #
+    # two clusters that each have readcounts of at least COLLAPSE_SMALL_REL * median_readcount are probably two alleles and shouldn't be merged
+    #
+    # redo single-linkage clustering but with stricter cutoffs for large clusters
+    #
+    n_blocked_merges = 0
+    if COLLAPSE_LARGE_DIST < COLLAPSE_DIST and len(all_consensus_tvrs) > 1:
+        collapse_dist_matrix = np.load(collapse_clust_params['dist_in'])['dist']
+        clust_readcounts = [len(n[1]) for n in clusters_with_tvrs]
+        median_group_readcount = read_weighted_median([sum([clust_readcounts[n] for n in m]) for m in clustered_consensus_tvrs])
+        is_large = [n >= COLLAPSE_SMALL_REL * median_group_readcount for n in clust_readcounts]
+        # disabled for somatic
+        if COLLAPSE_BY_READCOUNT is False:
+            is_large = [True for n in clust_readcounts]
+        #
+        constrained_groups = []
+        for tvr_clust in clustered_consensus_tvrs:
+            if sum([is_large[n] for n in tvr_clust]) < 2:
+                constrained_groups.append(tvr_clust)
+                continue
+            group_root = {n:n for n in tvr_clust}
+            group_members = {n:[n] for n in tvr_clust}
+            group_edges = []
+            for (ci, i) in enumerate(tvr_clust):
+                for j in tvr_clust[ci+1:]:
+                    if collapse_dist_matrix[i,j] <= COLLAPSE_DIST:
+                        group_edges.append((collapse_dist_matrix[i,j], i, j))
+            for (my_dist, i, j) in sorted(group_edges):
+                (root_i, root_j) = (group_root[i], group_root[j])
+                if root_i == root_j:
+                    continue
+                blocked = False
+                for a in group_members[root_i]:
+                    for b in group_members[root_j]:
+                        if is_large[a] and is_large[b] and collapse_dist_matrix[a,b] > COLLAPSE_LARGE_DIST:
+                            blocked = True
+                if blocked:
+                    n_blocked_merges += 1
+                    continue
+                for n in group_members[root_j]:
+                    group_root[n] = root_i
+                group_members[root_i].extend(group_members[root_j])
+                del group_members[root_j]
+            for k in group_members.keys():
+                constrained_groups.append(sorted(group_members[k]))
+        clustered_consensus_tvrs = [n[1] for n in sorted([(len(m), m) for m in constrained_groups], reverse=True)]
+    #
     temp_clusters_with_tvrs = copy.deepcopy(clusters_with_tvrs)
     clusters_with_tvrs = []
     for tvr_clust in clustered_consensus_tvrs:
@@ -743,6 +809,8 @@ def main(raw_args=None):
         print(' - no duplicates found')
     else:
         print(f' - {len(temp_clusters_with_tvrs)} clusters --> {len(clusters_with_tvrs)} clusters')
+    if n_blocked_merges > 0:
+        print(f' - {n_blocked_merges} skipped merges between clusters with large readcounts')
     del temp_clusters_with_tvrs
 
     # get subtels for reads with blank tvrs
@@ -1052,7 +1120,7 @@ def main(raw_args=None):
                     (arm_1, arm_2) = (sorted_arms[0], candidate_arms[0])
                     n_anchored = sum([len(n) for n in readnames_by_arm.values()])
                     # candidates are sorted by read count, so if this one is too small the rest are too
-                    if len(readnames_by_arm[arm_2]) < max(SUBTEL_SPLIT_MIN_READS, SUBTEL_SPLIT_MIN_FRAC * n_anchored):
+                    if len(readnames_by_arm[arm_2]) < max(SUBTEL_SPLIT_MIN_READS, SPLIT_MIN_FRAC * n_anchored):
                         break
                     (div_pos, div_dat) = find_subtel_divergence([subtel_seq_by_readname[n] for n in readnames_by_arm[arm_1]], [subtel_seq_by_readname[n] for n in readnames_by_arm[arm_2]])
                     if div_pos is None:
@@ -1199,15 +1267,19 @@ def main(raw_args=None):
         n_alleles_before_collapsing = len(ALLELE_TEL_DAT)
         random.seed(RNG_SEED)
         #
-        # [t1] any two alleles on the same arm merge if dist <= COLLAPSE_DIST
+        # [t1] any two alleles on the same arm merge if dist <= COLLAPSE_DIST (or <= COLLAPSE_LARGE_DIST if neither allele is small)
         # [t2] a small allele merges into its closest larger allele on the same arm, if dist <= COLLAPSE_SMALL_DIST
         #  - if the arm has < 2 well-covered alleles besides it, only merge into an allele anchored to the same ref contig
         # [t3] small alleles with no partner on their own arm: check alleles on other arms with dist <= COLLAPSE_CROSS_DIST (optional)
+        # [t4] any two alleles anchored to the same ref contig merge if the shorter tvr is a prefix of the longer one
         #
         my_arms = [n[0].split(',')[0] for n in ALLELE_TEL_DAT]
         my_readcounts = [len(n[5].split(',')) for n in ALLELE_TEL_DAT]
-        median_readcount = np.median(my_readcounts)
+        median_readcount = read_weighted_median(my_readcounts)
         is_small = [bool(n / median_readcount <= COLLAPSE_SMALL_REL) for n in my_readcounts]
+        # disabled for somatic
+        if COLLAPSE_BY_READCOUNT is False:
+            is_small = [False for n in my_readcounts]
         # precompute pairwise TVR distances, dist for blank TVRs is None
         collapse_dist = {}
         for i in range(len(ALLELE_TEL_DAT)):
@@ -1229,12 +1301,16 @@ def main(raw_args=None):
                 if my_arms[i] == my_arms[j]:
                     my_dist = collapse_dist[(i,j)]
                     if my_dist is not None and my_dist <= COLLAPSE_DIST and (i,j) not in blocked_pairs:
-                        merge_pairs.append((i, j, my_dist, 1))
+                        if is_small[i] or is_small[j] or my_dist <= COLLAPSE_LARGE_DIST:
+                            merge_pairs.append((i, j, my_dist, 1))
         # [t2]
         for i in range(len(ALLELE_TEL_DAT)):
-            if is_small[i] is False or INTERSTITIAL_FLAG in get_allele_flags(ALLELE_TEL_DAT[i][3]) or my_arms[i] in [UNCLUST_CHR, BLANK_CHR]:
+            if is_small[i] is False or my_arms[i] in [UNCLUST_CHR, BLANK_CHR]:
                 continue
+            # interstitial alleles can only merge into other interstitial alleles (and non-interstitial into non-interstitial)
+            i_interstitial = INTERSTITIAL_FLAG in get_allele_flags(ALLELE_TEL_DAT[i][3])
             same_arm = [j for j in range(len(ALLELE_TEL_DAT)) if j != i and my_arms[j] == my_arms[i] and my_readcounts[j] > my_readcounts[i]]
+            same_arm = [j for j in same_arm if (INTERSTITIAL_FLAG in get_allele_flags(ALLELE_TEL_DAT[j][3])) == i_interstitial]
             n_big = len([j for j in same_arm if is_small[j] is False])
             # just compare prefixes, small alleles are often reads that ended partway through another allele's longer tvr
             candidates = []
@@ -1249,11 +1325,30 @@ def main(raw_args=None):
                     merge_pairs.append((i, candidates[0][1], candidates[0][0], 2))
                     continue
             # [t3]
-            if COLLAPSE_CROSS_DIST > 0:
+            if COLLAPSE_CROSS_DIST > 0 and i_interstitial is False:
                 other_arms = [j for j in range(len(ALLELE_TEL_DAT)) if j != i and my_arms[j] != my_arms[i] and my_readcounts[j] > my_readcounts[i] and INTERSTITIAL_FLAG not in get_allele_flags(ALLELE_TEL_DAT[j][3])]
                 candidates = sorted([(collapse_dist[(i,j)], j) for j in other_arms if collapse_dist[(i,j)] is not None and (i,j) not in blocked_pairs])
                 if candidates and candidates[0][0] <= COLLAPSE_CROSS_DIST:
                     merge_pairs.append((i, candidates[0][1], candidates[0][0], 3))
+        # [t4]
+        pref_merged = set()
+        if COLLAPSE_PREF_DIST > 0:
+            for i in range(len(ALLELE_TEL_DAT)):
+                for j in range(i+1, len(ALLELE_TEL_DAT)):
+                    if my_arms[i] != my_arms[j] or my_arms[i] in [UNCLUST_CHR, BLANK_CHR] or (i,j) in blocked_pairs:
+                        continue
+                    if ALLELE_TEL_DAT[i][2].split(',')[0] != ALLELE_TEL_DAT[j][2].split(',')[0]:
+                        continue
+                    if (INTERSTITIAL_FLAG in get_allele_flags(ALLELE_TEL_DAT[i][3])) != (INTERSTITIAL_FLAG in get_allele_flags(ALLELE_TEL_DAT[j][3])):
+                        continue
+                    (tvr_short, tvr_long) = sorted([ALLELE_TEL_DAT[i][9], ALLELE_TEL_DAT[j][9]], key=len)
+                    if len(tvr_short) == 0:
+                        continue
+                    pref_dist = quick_compare_tvrs(tvr_short, tvr_long[:len(tvr_short)])
+                    if pref_dist <= COLLAPSE_PREF_DIST:
+                        merge_pairs.append((i, j, pref_dist, 4))
+                        pref_merged.add(i)
+                        pref_merged.add(j)
         #
         # group the merges (merge each group into its allele with the most reads)
         #
@@ -1300,6 +1395,20 @@ def main(raw_args=None):
                 tvr_adj = int(absorbed_dat[8]) - int(merged_dat[8])
                 absorbed_dat[5] = ','.join([str(int(m) + tvr_adj) for m in absorbed_dat[5].split(',')])
                 which_ind, merged_dat = merge_allele_tsv_dat(merged_dat, absorbed_dat, ALLELE_TL_METHOD)
+            # [t4] merges keep the longest tvr of the alleles they joined (read TLs are shifted accordingly)
+            pref_inds = [n for n in group_inds if n in pref_merged]
+            if pref_inds:
+                longest = sorted(pref_inds, key=lambda n: (-int(ALLELE_TEL_DAT[n][8]), -my_readcounts[n]))[0]
+                tvr_adj = int(ALLELE_TEL_DAT[longest][8]) - int(merged_dat[8])
+                if tvr_adj > 0:
+                    merged_dat[8] = ALLELE_TEL_DAT[longest][8]
+                    merged_dat[9] = ALLELE_TEL_DAT[longest][9]
+                    merged_dat[5] = ','.join([str(int(m) - tvr_adj) for m in merged_dat[5].split(',')])
+                    merged_dat[4] = str(int(choose_tl_from_observations([int(m) for m in merged_dat[5].split(',')], ALLELE_TL_METHOD)))
+                    # list the allele whose tvr we kept first, the final tvr plot takes the consensus from the first id
+                    merged_ids = merged_dat[3].split(',')
+                    merged_ids.remove(ALLELE_TEL_DAT[longest][3])
+                    merged_dat[3] = ','.join([ALLELE_TEL_DAT[longest][3]] + merged_ids)
             collapsed_dat.append(merged_dat)
         ALLELE_TEL_DAT = collapsed_dat
         sys.stdout.write(' (' + str(int(time.perf_counter() - tt)) + ' sec)\n')
@@ -1314,13 +1423,13 @@ def main(raw_args=None):
     if len(ref_readcounts) == 0:
         ref_readcounts = my_readcounts
     if len(ref_readcounts):
-        min_readcount = LOW_READCOUNT_REL * np.median(ref_readcounts)
+        min_readcount = LOWCOUNT_REL * read_weighted_median(ref_readcounts)
         num_flagged = 0
         for i in range(len(ALLELE_TEL_DAT)):
             if my_readcounts[i] < min_readcount:
                 ALLELE_TEL_DAT[i][3] += LOW_READCOUNT_FLAG
                 num_flagged += 1
-        print(f'flagged {num_flagged} alleles with < {min_readcount:.1f} reads ({LOW_READCOUNT_REL} x median readcount)')
+        print(f'flagged {num_flagged} alleles with < {min_readcount:.1f} reads ({LOWCOUNT_REL} x median readcount)')
 
     #=====================================================#
     #
