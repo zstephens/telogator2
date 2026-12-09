@@ -1299,6 +1299,8 @@ def main(raw_args=None):
         for i in range(len(ALLELE_TEL_DAT)):
             for j in range(i+1, len(ALLELE_TEL_DAT)):
                 if my_arms[i] == my_arms[j]:
+                    if (INTERSTITIAL_FLAG in get_allele_flags(ALLELE_TEL_DAT[i][3])) != (INTERSTITIAL_FLAG in get_allele_flags(ALLELE_TEL_DAT[j][3])):
+                        continue
                     my_dist = collapse_dist[(i,j)]
                     if my_dist is not None and my_dist <= COLLAPSE_DIST and (i,j) not in blocked_pairs:
                         if is_small[i] or is_small[j] or my_dist <= COLLAPSE_LARGE_DIST:
